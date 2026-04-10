@@ -8,9 +8,9 @@ defmodule IotGateway.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      # Start connection supervisor first so Server can hand sockets to it
-      IotGateway.ConnectionSupervisor,
-      IotGateway.Server
+      IotGateway.DeviceRegistry,       # Registry — must be first
+      IotGateway.ConnectionSupervisor, # DynamicSupervisor for connections
+      IotGateway.Server                # TCP acceptor GenServer
     ]
 
     opts = [strategy: :one_for_one, name: IotGateway.Supervisor]

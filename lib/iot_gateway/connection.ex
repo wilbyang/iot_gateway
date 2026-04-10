@@ -17,7 +17,7 @@ defmodule IotGateway.Connection do
   use GenServer, restart: :temporary
   require Logger
 
-  alias IotGateway.Protocol
+  alias IotGateway.{Protocol, DeviceRegistry, AlertEngine}
 
   @auth_timeout_ms 10_000  # evict unauthenticated devices after 10 s
 
@@ -38,9 +38,10 @@ defmodule IotGateway.Connection do
     {:ok, %{socket: socket, state: :waiting_auth, device_id: nil, auth_timer: auth_timer}}
   end
 
-  # ── inbound TCP data ─────────────────────────────────────────────────────
+  # ── handle_info — all clauses grouped ────────────────────────────────────
 
   @impl true
+  # Inbound TCP data
   def handle_info({:tcp, socket, payload}, %{socket: socket} = s) do
     s =
       case Protocol.decode(payload) do
@@ -57,30 +58,44 @@ defmodule IotGateway.Connection do
     {:noreply, s}
   end
 
+  # Socket closed by device
   def handle_info({:tcp_closed, _}, s) do
     Logger.info("[conn #{inspect(self())}] #{s.device_id || "unauthenticated"} closed")
     {:stop, :normal, s}
   end
 
+  # Socket error
   def handle_info({:tcp_error, _, reason}, s) do
     Logger.warning("[conn #{inspect(self())}] tcp error: #{inspect(reason)}")
     {:stop, reason, s}
   end
 
+  # Auth deadline expired while still unauthenticated
   def handle_info(:auth_timeout, %{state: :waiting_auth} = s) do
     Logger.warning("[conn #{inspect(self())}] auth timeout, closing")
     send_msg(s.socket, %{"type" => "auth_error", "reason" => "timeout"})
     {:stop, :normal, s}
   end
 
-  def handle_info(:auth_timeout, s), do: {:noreply, s}  # already authed
+  # Auth timeout fired but device already authenticated — ignore
+  def handle_info(:auth_timeout, s), do: {:noreply, s}
 
-  # ── message dispatch by FSM state ────────────────────────────────────────
+  # Alert broadcast from AlertEngine
+  def handle_info({:broadcast, alert}, %{state: :connected} = s) do
+    send_msg(s.socket, alert)
+    {:noreply, s}
+  end
+
+  def handle_info({:broadcast, _alert}, s), do: {:noreply, s}
+
+  # ── handle_message — FSM dispatch (all clauses grouped) ──────────────────
 
   defp handle_message(%{"type" => "auth", "device_id" => id, "token" => tok},
                       %{state: :waiting_auth} = s) do
     if Protocol.valid_token?(id, tok) do
       Process.cancel_timer(s.auth_timer)
+      # Register in the global device registry so we can receive broadcasts
+      Registry.register(DeviceRegistry, id, :connection)
       Logger.info("[conn #{inspect(self())}] auth OK — device #{id}")
       send_msg(s.socket, %{"type" => "auth_ok", "device_id" => id})
       %{s | state: :connected, device_id: id}
@@ -101,10 +116,12 @@ defmodule IotGateway.Connection do
                       %{state: :connected} = s) do
     Logger.info("[device #{s.device_id}] #{sensor}=#{value} @#{ts}")
     send_msg(s.socket, %{"type" => "ack", "sensor" => sensor})
+    # Evaluate thresholds; may broadcast alert to all connected devices
+    AlertEngine.evaluate(s.device_id, sensor, value)
     s
   end
 
-  # Any message while not authed → reject
+  # Any message while not authed → reject and close
   defp handle_message(msg, %{state: :waiting_auth} = s) do
     Logger.warning("[conn #{inspect(self())}] unauthed message: #{inspect(msg)}")
     send_msg(s.socket, %{"type" => "auth_error", "reason" => "not_authenticated"})
