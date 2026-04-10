@@ -1,10 +1,14 @@
 defmodule IotGateway.Server do
   @moduledoc """
-  Stage 1 — Naive single-process TCP server.
+  Stage 2 — Concurrent: spawn an unlinked process per connection.
 
-  Accepts ONE client at a time. The acceptor and the connection handler
-  are the same process, so the second device must wait in the OS backlog
-  until the first one disconnects.
+  The acceptor loop now only accepts and immediately hands off — it never
+  blocks on a single device. Thousands of devices can be connected at once.
+
+  What's still missing:
+  - No supervision: a crashed handler silently disappears.
+  - No connection limit: a flood of connections exhausts memory.
+  - No shared state: can't broadcast alerts to all connected devices.
 
   Protocol (this stage): newline-delimited plain text.
     → "reading temp 23.4\n"
@@ -19,37 +23,44 @@ defmodule IotGateway.Server do
     {:ok, listen_socket} =
       :gen_tcp.listen(@port, [
         :binary,
-        packet: :line,    # kernel splits stream at \n for us
-        active: false,    # we drive recv/2 explicitly — simplest mental model
+        packet: :line,
+        active: false,
         reuseaddr: true
       ])
 
-    Logger.info("[naive] listening on port #{@port}")
+    Logger.info("[concurrent] listening on port #{@port}")
     accept_loop(listen_socket)
   end
 
-  # ── single accept → handle → loop ────────────────────────────────────────
+  # ── acceptor: only accepts and spawns ────────────────────────────────────
 
   defp accept_loop(listen_socket) do
     {:ok, client} = :gen_tcp.accept(listen_socket)
-    Logger.info("[naive] device connected")
-    serve(client)
+
+    # Spawn handler, then transfer socket ownership so the new process
+    # receives TCP messages and errors, not the acceptor.
+    pid = spawn(fn -> serve(client) end)
+    :gen_tcp.controlling_process(client, pid)
+
+    Logger.info("[concurrent] device connected → handler #{inspect(pid)}")
     accept_loop(listen_socket)
   end
+
+  # ── per-connection handler ────────────────────────────────────────────────
 
   defp serve(socket) do
     case :gen_tcp.recv(socket, 0) do
       {:ok, line} ->
         line = String.trim(line)
-        Logger.info("[naive] recv: #{line}")
+        Logger.info("[#{inspect(self())}] recv: #{line}")
         :gen_tcp.send(socket, "ACK #{line}\n")
         serve(socket)
 
       {:error, :closed} ->
-        Logger.info("[naive] device disconnected")
+        Logger.info("[#{inspect(self())}] disconnected")
 
       {:error, reason} ->
-        Logger.warning("[naive] error: #{inspect(reason)}")
+        Logger.warning("[#{inspect(self())}] error: #{inspect(reason)}")
     end
   end
 end
