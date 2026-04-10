@@ -7,13 +7,12 @@ defmodule IotGateway.Application do
 
   @impl true
   def start(_type, _args) do
+    # Stage 1: kick off the blocking server in a plain Task so the
+    # application supervisor itself can still start.
     children = [
-      # Starts a worker by calling: IotGateway.Worker.start_link(arg)
-      # {IotGateway.Worker, arg}
+      {Task, fn -> IotGateway.Server.start() end}
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
     opts = [strategy: :one_for_one, name: IotGateway.Supervisor]
     Supervisor.start_link(children, opts)
   end
