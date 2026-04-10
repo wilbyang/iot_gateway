@@ -7,10 +7,10 @@ defmodule IotGateway.Application do
 
   @impl true
   def start(_type, _args) do
-    # Stage 1: kick off the blocking server in a plain Task so the
-    # application supervisor itself can still start.
     children = [
-      {Task, fn -> IotGateway.Server.start() end}
+      # Start connection supervisor first so Server can hand sockets to it
+      IotGateway.ConnectionSupervisor,
+      IotGateway.Server
     ]
 
     opts = [strategy: :one_for_one, name: IotGateway.Supervisor]

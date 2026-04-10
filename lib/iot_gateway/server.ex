@@ -1,66 +1,73 @@
 defmodule IotGateway.Server do
   @moduledoc """
-  Stage 2 — Concurrent: spawn an unlinked process per connection.
+  Stage 3 — OTP: supervised acceptor + DynamicSupervisor for connections.
 
-  The acceptor loop now only accepts and immediately hands off — it never
-  blocks on a single device. Thousands of devices can be connected at once.
+  The acceptor runs as a long-lived GenServer (restart: :permanent).
+  Each accepted socket becomes a supervised Connection (restart: :temporary).
+  Crashes in one connection can't affect others; the supervisor tree restarts
+  the acceptor if it ever dies unexpectedly.
 
-  What's still missing:
-  - No supervision: a crashed handler silently disappears.
-  - No connection limit: a flood of connections exhausts memory.
-  - No shared state: can't broadcast alerts to all connected devices.
+  active: :once in Connection.init/1 replaces the manual recv loop: the
+  socket delivers TCP messages directly to the process mailbox.
 
   Protocol (this stage): newline-delimited plain text.
     → "reading temp 23.4\n"
     ← "ACK reading temp 23.4\n"
   """
 
+  use GenServer
   require Logger
 
   @port 4000
 
-  def start do
+  # ── public API ───────────────────────────────────────────────────────────
+
+  def start_link(_opts) do
+    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  end
+
+  # ── GenServer callbacks ──────────────────────────────────────────────────
+
+  @impl true
+  def init(:ok) do
     {:ok, listen_socket} =
       :gen_tcp.listen(@port, [
         :binary,
         packet: :line,
-        active: false,
+        active: false,   # acceptor itself never reads data, only accepts
         reuseaddr: true
       ])
 
-    Logger.info("[concurrent] listening on port #{@port}")
-    accept_loop(listen_socket)
+    Logger.info("[otp] listening on port #{@port}")
+    # Trigger the first accept without blocking init/1
+    send(self(), :accept)
+    {:ok, %{listen_socket: listen_socket}}
   end
 
-  # ── acceptor: only accepts and spawns ────────────────────────────────────
+  # Non-blocking accept: handle_info returns immediately after spawning
+  # a Connection, then sends :accept to itself again.
+  @impl true
+  def handle_info(:accept, %{listen_socket: ls} = state) do
+    case :gen_tcp.accept(ls, 500) do
+      {:ok, client} ->
+        {:ok, pid} = IotGateway.ConnectionSupervisor.start_connection(client)
+        # Transfer ownership: client socket now belongs to the Connection GenServer
+        :gen_tcp.controlling_process(client, pid)
+        Logger.info("[otp] accepted → #{inspect(pid)}")
 
-  defp accept_loop(listen_socket) do
-    {:ok, client} = :gen_tcp.accept(listen_socket)
-
-    # Spawn handler, then transfer socket ownership so the new process
-    # receives TCP messages and errors, not the acceptor.
-    pid = spawn(fn -> serve(client) end)
-    :gen_tcp.controlling_process(client, pid)
-
-    Logger.info("[concurrent] device connected → handler #{inspect(pid)}")
-    accept_loop(listen_socket)
-  end
-
-  # ── per-connection handler ────────────────────────────────────────────────
-
-  defp serve(socket) do
-    case :gen_tcp.recv(socket, 0) do
-      {:ok, line} ->
-        line = String.trim(line)
-        Logger.info("[#{inspect(self())}] recv: #{line}")
-        :gen_tcp.send(socket, "ACK #{line}\n")
-        serve(socket)
-
-      {:error, :closed} ->
-        Logger.info("[#{inspect(self())}] disconnected")
+      {:error, :timeout} ->
+        :ok  # no client waiting, loop back
 
       {:error, reason} ->
-        Logger.warning("[#{inspect(self())}] error: #{inspect(reason)}")
+        Logger.error("[otp] accept error: #{inspect(reason)}")
     end
+
+    send(self(), :accept)
+    {:noreply, state}
+  end
+
+  @impl true
+  def terminate(_reason, %{listen_socket: ls}) do
+    :gen_tcp.close(ls)
   end
 end
