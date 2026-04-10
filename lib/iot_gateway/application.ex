@@ -1,16 +1,30 @@
 defmodule IotGateway.Application do
-  # See https://hexdocs.pm/elixir/Application.html
-  # for more information on OTP Applications
   @moduledoc false
 
   use Application
 
+  @port 4000
+
   @impl true
   def start(_type, _args) do
+    # Attach telemetry handlers before any process starts
+    IotGateway.Telemetry.attach()
+
     children = [
-      IotGateway.DeviceRegistry,       # Registry — must be first
-      IotGateway.ConnectionSupervisor, # DynamicSupervisor for connections
-      IotGateway.Server                # TCP acceptor GenServer
+      # 1. Registry — must start first; connections register here after auth
+      IotGateway.DeviceRegistry,
+
+      # 2. ThousandIsland TCP server
+      #    - num_acceptors: pool of OS-level accept() callers (default 100)
+      #    - num_connections: hard cap; new connections are queued at TCP level
+      #    - shutdown_timeout: millis to wait for in-flight connections on drain
+      {ThousandIsland,
+       port: @port,
+       handler_module: IotGateway.Handler,
+       num_acceptors: 100,
+       num_connections: 16_384,
+       shutdown_timeout: 15_000,
+       handler_options: %{}}
     ]
 
     opts = [strategy: :one_for_one, name: IotGateway.Supervisor]

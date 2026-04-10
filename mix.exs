@@ -22,7 +22,10 @@ defmodule IotGateway.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:jason, "~> 1.4"}
+      {:jason, "~> 1.4"},
+      {:thousand_island, "~> 1.3"},
+      {:telemetry, "~> 1.2"},
+      {:telemetry_metrics, "~> 1.0"}
     ]
   end
 end
