@@ -33,8 +33,8 @@ defmodule IotGateway.Server do
     {:ok, listen_socket} =
       :gen_tcp.listen(@port, [
         :binary,
-        packet: :line,
-        active: false,   # acceptor itself never reads data, only accepts
+        packet: :raw,    # Connection.init/1 sets packet: 4 after accept
+        active: false,   # acceptor never reads data, only accepts
         reuseaddr: true
       ])
 

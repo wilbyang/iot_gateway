@@ -1,19 +1,25 @@
 defmodule IotGateway.Connection do
   @moduledoc """
-  Per-connection GenServer.
+  Per-connection GenServer with explicit authentication FSM.
 
-  Owns one TCP socket for its lifetime. Runs in active: :once mode —
-  the socket delivers exactly one TCP message as an Erlang message, then
-  goes quiet until we re-arm it. This lets the process mailbox act as a
-  natural backpressure buffer: the device can't flood us faster than we
-  can schedule.
+  States:
+    :waiting_auth  — socket just accepted; first message MUST be auth
+    :connected     — device authenticated; readings accepted
 
-  Supervised by IotGateway.ConnectionSupervisor, so crashes are logged
-  and the socket is cleaned up automatically.
+  A device that sends any message other than auth while in :waiting_auth
+  gets an auth_error response and the connection is closed. There is a
+  configurable auth timeout: devices that never send auth are evicted.
+
+  active: :once keeps backpressure: we arm the socket for exactly one
+  inbound message at a time, process it, then re-arm.
   """
 
-  use GenServer, restart: :temporary  # don't restart on device disconnect
+  use GenServer, restart: :temporary
   require Logger
+
+  alias IotGateway.Protocol
+
+  @auth_timeout_ms 10_000  # evict unauthenticated devices after 10 s
 
   # ── public API ───────────────────────────────────────────────────────────
 
@@ -25,33 +31,95 @@ defmodule IotGateway.Connection do
 
   @impl true
   def init(socket) do
-    # Switch to active: :once — deliver the FIRST packet as a message,
-    # then pause. We re-arm after each message in handle_info.
-    :inet.setopts(socket, active: :once)
-    {:ok, %{socket: socket}}
+    # packet: 4 → kernel reads the 4-byte header and delivers only the payload
+    :inet.setopts(socket, packet: 4, active: :once)
+
+    auth_timer = Process.send_after(self(), :auth_timeout, @auth_timeout_ms)
+    {:ok, %{socket: socket, state: :waiting_auth, device_id: nil, auth_timer: auth_timer}}
   end
 
-  # Incoming TCP data (line, because listen_socket was opened with packet: :line)
+  # ── inbound TCP data ─────────────────────────────────────────────────────
+
   @impl true
-  def handle_info({:tcp, socket, line}, %{socket: socket} = state) do
-    line = String.trim(line)
-    Logger.info("[conn #{inspect(self())}] recv: #{line}")
-    :gen_tcp.send(socket, "ACK #{line}\n")
-    # Re-arm: receive exactly one more message, then pause again.
-    :inet.setopts(socket, active: :once)
-    {:noreply, state}
+  def handle_info({:tcp, socket, payload}, %{socket: socket} = s) do
+    s =
+      case Protocol.decode(payload) do
+        {:ok, msg} -> handle_message(msg, s)
+        {:error, reason} ->
+          Logger.warning("[conn #{inspect(self())}] bad frame: #{inspect(reason)}")
+          s
+      end
+
+    if s.state != :closed do
+      :inet.setopts(socket, active: :once)
+    end
+
+    {:noreply, s}
   end
 
-  # Socket closed by device
-  def handle_info({:tcp_closed, _socket}, state) do
-    Logger.info("[conn #{inspect(self())}] device disconnected")
-    {:stop, :normal, state}
+  def handle_info({:tcp_closed, _}, s) do
+    Logger.info("[conn #{inspect(self())}] #{s.device_id || "unauthenticated"} closed")
+    {:stop, :normal, s}
   end
 
-  # Socket error
-  def handle_info({:tcp_error, _socket, reason}, state) do
-    Logger.warning("[conn #{inspect(self())}] error: #{inspect(reason)}")
-    {:stop, reason, state}
+  def handle_info({:tcp_error, _, reason}, s) do
+    Logger.warning("[conn #{inspect(self())}] tcp error: #{inspect(reason)}")
+    {:stop, reason, s}
+  end
+
+  def handle_info(:auth_timeout, %{state: :waiting_auth} = s) do
+    Logger.warning("[conn #{inspect(self())}] auth timeout, closing")
+    send_msg(s.socket, %{"type" => "auth_error", "reason" => "timeout"})
+    {:stop, :normal, s}
+  end
+
+  def handle_info(:auth_timeout, s), do: {:noreply, s}  # already authed
+
+  # ── message dispatch by FSM state ────────────────────────────────────────
+
+  defp handle_message(%{"type" => "auth", "device_id" => id, "token" => tok},
+                      %{state: :waiting_auth} = s) do
+    if Protocol.valid_token?(id, tok) do
+      Process.cancel_timer(s.auth_timer)
+      Logger.info("[conn #{inspect(self())}] auth OK — device #{id}")
+      send_msg(s.socket, %{"type" => "auth_ok", "device_id" => id})
+      %{s | state: :connected, device_id: id}
+    else
+      Logger.warning("[conn #{inspect(self())}] auth FAIL — device #{id}")
+      send_msg(s.socket, %{"type" => "auth_error", "reason" => "invalid_token"})
+      %{s | state: :closed}
+    end
+  end
+
+  defp handle_message(%{"type" => "ping"}, %{state: :connected} = s) do
+    send_msg(s.socket, %{"type" => "pong"})
+    s
+  end
+
+  defp handle_message(%{"type" => "reading", "sensor" => sensor,
+                         "value" => value, "ts" => ts},
+                      %{state: :connected} = s) do
+    Logger.info("[device #{s.device_id}] #{sensor}=#{value} @#{ts}")
+    send_msg(s.socket, %{"type" => "ack", "sensor" => sensor})
+    s
+  end
+
+  # Any message while not authed → reject
+  defp handle_message(msg, %{state: :waiting_auth} = s) do
+    Logger.warning("[conn #{inspect(self())}] unauthed message: #{inspect(msg)}")
+    send_msg(s.socket, %{"type" => "auth_error", "reason" => "not_authenticated"})
+    %{s | state: :closed}
+  end
+
+  defp handle_message(msg, s) do
+    Logger.debug("[device #{s.device_id}] unknown message: #{inspect(msg)}")
+    s
+  end
+
+  # ── helpers ──────────────────────────────────────────────────────────────
+
+  defp send_msg(socket, msg) do
+    :gen_tcp.send(socket, Protocol.encode(msg))
   end
 
   @impl true
